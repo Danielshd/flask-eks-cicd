@@ -1,7 +1,7 @@
 name: CI/CD Pipeline
 
 # push / PR: test, lint the Helm chart, build and scan the image (no cloud credentials)
-# manual run: build, push to Docker Hub and deploy to EKS (needs a running cluster)
+# manual run: push the exact image that was scanned, then deploy it to EKS by digest
 on:
   push:
     branches: [main]
@@ -23,6 +23,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt pytest
@@ -32,8 +33,10 @@ jobs:
 
       - uses: azure/setup-helm@v4
 
-      - name: Helm lint
-        run: helm lint ./helm/flask-app
+      - name: Helm lint and render
+        run: |
+          helm lint ./helm/flask-app
+          helm template flask-app ./helm/flask-app > /dev/null
 
   build-and-scan:
     needs: test
@@ -54,6 +57,19 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL
 
+      # Hand the scanned image to the deploy job, so the image that ships
+      # is byte-for-byte the image that passed the scan (no rebuild).
+      - name: Save scanned image
+        if: github.event_name == 'workflow_dispatch'
+        run: docker save ${{ env.IMAGE_NAME }}:${{ github.sha }} -o image.tar
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
   deploy:
     if: github.event_name == 'workflow_dispatch'
     needs: build-and-scan
@@ -61,18 +77,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - name: Load scanned image
+        run: docker load -i image.tar
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push image (tagged with commit SHA)
+      - name: Push image (commit SHA tag only) and capture its digest
+        id: push
         run: |
           IMAGE=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
-          docker build -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} $IMAGE:${{ github.sha }}
           docker push $IMAGE:${{ github.sha }}
-          docker push $IMAGE:latest
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' $IMAGE:${{ github.sha }} | cut -d@ -f2)
+          echo "repository=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Pushed $IMAGE@$DIGEST"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -86,11 +113,11 @@ jobs:
 
       - uses: azure/setup-helm@v4
 
-      - name: Deploy with Helm
+      - name: Deploy with Helm (pinned by digest)
         run: |
           helm upgrade --install flask-app ./helm/flask-app \
-            --set image.repository=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }} \
-            --set image.tag=${{ github.sha }} \
+            --set image.repository=${{ steps.push.outputs.repository }} \
+            --set image.digest=${{ steps.push.outputs.digest }} \
             --wait --timeout 5m
 
       - name: Verify rollout

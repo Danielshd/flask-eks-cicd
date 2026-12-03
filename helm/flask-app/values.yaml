@@ -1,9 +1,12 @@
 replicaCount: 1
 
 image:
-  # Overridden by the pipeline with the real Docker Hub repository and commit SHA tag
+  # The pipeline sets repository and digest, so a deploy always runs the exact image that was scanned
   repository: docker.io/YOUR_DOCKERHUB_USERNAME/flask-hello-world
-  tag: latest
+  # Used only when digest is empty. Defaults to the chart's appVersion (never "latest")
+  tag: ""
+  # sha256:... ; takes precedence over tag
+  digest: ""
   pullPolicy: IfNotPresent
 
 service:
